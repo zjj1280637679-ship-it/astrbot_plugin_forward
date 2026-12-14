@@ -13,6 +13,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
 import time
 import uuid
@@ -313,24 +314,52 @@ class ForwardPlugin(Star):
 
     # ------------------------------------------------------------ 状态持久化
 
+    @staticmethod
+    def _atomic_write_text(path: Path, payload: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def _load_state(self):
         try:
             with open(self._state_path, encoding="utf-8") as f:
                 st = json.load(f)
             st.setdefault("records", [])
             st.setdefault("sender_hits", {})
+            # Startup-only recovery: mark lingering IN_FLIGHT records from a prior crash as
+            # INTERRUPTED while preserving fp/anchors until TTL expires (strict at-most-once).
+            recovered = 0
+            for rec in st.get("records", []):
+                if isinstance(rec, dict) and rec.get("state") == "IN_FLIGHT":
+                    rec["state"] = "INTERRUPTED"
+                    recovered += 1
+            if recovered:
+                logger.warning(
+                    "[forward] 启动恢复：将 %d 条上次中断遗留的 IN_FLIGHT 记录标记为 INTERRUPTED（保留去重直至 TTL 过期）",
+                    recovered,
+                )
             return st
         except Exception:
             return {"records": [], "sender_hits": {}}
 
     def _save_state(self):
         try:
-            tmp = self._state_path.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(self._state, f, ensure_ascii=False)
-            tmp.replace(self._state_path)
+            payload = json.dumps(self._state, ensure_ascii=False)
+            self._atomic_write_text(self._state_path, payload)
         except Exception:
             logger.exception("[forward] 状态写入失败")
+
+    async def _save_state_async(self):
+        try:
+            payload = json.dumps(self._state, ensure_ascii=False)
+            await asyncio.to_thread(self._atomic_write_text, self._state_path, payload)
+        except Exception:
+            logger.exception("[forward] 状态异步写入失败")
 
     def _live_records(self, now):
         recs = [
@@ -710,7 +739,7 @@ class ForwardPlugin(Star):
             self._state.setdefault("records", []).append(record)
             self._state.setdefault("sender_hits", {}).setdefault(sender, []).append(now)
             self._last_broadcast = now
-            self._save_state()
+            await self._save_state_async()
 
         # 锁外执行外部副作用（D4）
         sent, failed, unknown = [], [], []
@@ -729,8 +758,9 @@ class ForwardPlugin(Star):
             if self._interval:
                 await asyncio.sleep(self._interval)
 
-        record["state"] = "COMPLETED" if not (failed or unknown) else "PARTIAL"
-        self._save_state()
+        async with self._lock:
+            record["state"] = "COMPLETED" if not (failed or unknown) else "PARTIAL"
+            await self._save_state_async()
 
         return self._ok_receipt(
             record, sent, failed, unknown, truncated, scope, names

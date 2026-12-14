@@ -22,7 +22,10 @@
 - 目标群无关新消息血缘误伤率：`0%`；同内容/轻改写回弹环路拦截率：`100%`。
 - `list_targets` 对非管理员隐藏黑名单/未开放外群率：`100%`。
 
-## 5. 仓库归属与脱敏清单
+## 5. 补丁 vs 机制 ADR 与仓归属
+- **ADR 决策**：
+  - 保留轻量 JSON 状态文件（<10 KB）而不迁 SQLite/重队列；终态写入收回 `self._lock` 锁内并采用唯一 `.tmp`（含 PID + 随机后缀）经 `asyncio.to_thread` 异步原子替换，消除 Windows 并发写同一 `.tmp` 引发 `PermissionError` 隐患；
+  - 启动 `_load_state()` 将崩溃遗留的 `IN_FLIGHT` 迁移为 `INTERRUPTED` 并保留 `fp`/`anchors` 直到 TTL 自然过期（**严禁直接删除**，守住崩溃后不重复轰炸已投递群的 at-most-once 不变量 I1，且绝不在运行期误杀在途任务）。
 - **归属**：公开仓 `astrbot_plugin_forward` + 私有备份仓 `astrbot-plugins-assets`。
 - **脱敏红线**：公开仓零真实 QQ 号/群号/本机路径/密钥；同步时严格排除 `data/`、`forward_state.json`、`__pycache__`。
 

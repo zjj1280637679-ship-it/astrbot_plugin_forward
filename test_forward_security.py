@@ -224,6 +224,58 @@ class TestForwardSecurity(unittest.TestCase):
             r_tg = json.loads(asyncio.run(plugin._do_forward(ev_tg, "quoted", "only", "1002")))
             self.assertEqual(r_tg["error"], fwd.E_UNSUPPORTED_PLATFORM)
 
+    def test_05_startup_in_flight_recovery_and_concurrent_atomic_save(self):
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "forward_state.json"
+            msg_chain = [Plain("崩溃前正在发送的消息")]
+            fp = fwd._fingerprint(msg_chain)
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "records": [
+                            {
+                                "fp": fp,
+                                "anchors": [],
+                                "norm_text": fwd._normalize_lineage_text("崩溃前正在发送的消息"),
+                                "epoch": "deadbeef",
+                                "targets": ["1002"],
+                                "scope": "only",
+                                "t0": _time.time(),
+                                "ttl": 600,
+                                "depth": 0,
+                                "state": "IN_FLIGHT",
+                            }
+                        ],
+                        "sender_hits": {},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Startup _load_state migrates lingering IN_FLIGHT -> INTERRUPTED while preserving dedup
+            plugin, _ = _make_plugin(tmp)
+            plugin._state_path = state_path
+            plugin._state = plugin._load_state()
+            self.assertEqual(plugin._state["records"][0]["state"], "INTERRUPTED")
+
+            ev_dup = _FakeEvent([Reply(id="30", chain=msg_chain)], group="1001", admin=True)
+            r_dup = json.loads(asyncio.run(plugin._do_forward(ev_dup, "quoted", "only", "1002")))
+            self.assertEqual(r_dup["error"], fwd.E_DUPLICATE)
+            self.assertEqual(r_dup["state"], "INTERRUPTED")
+
+            # 2. Concurrent async atomic saves use unique .tmp filenames with zero collisions
+            async def _hammer_saves():
+                await asyncio.gather(*(plugin._save_state_async() for _ in range(8)))
+
+            asyncio.run(_hammer_saves())
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["records"][0]["state"], "INTERRUPTED")
+            leftover_tmps = list(Path(tmp).glob("*.tmp"))
+            self.assertEqual(leftover_tmps, [])
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestForwardSecurity)
