@@ -17,7 +17,12 @@
   "admin_only_broadcast": {
     "type": "bool",
     "default": true,
-    "description": "scope=all 时是否强制管理员（G6）"
+    "description": "多群广播（all/except 及超额 only）是否强制管理员（G6）"
+  },
+  "non_admin_max_targets": {
+    "type": "int",
+    "default": 1,
+    "description": "admin_only_broadcast=true 时，非管理员通过 scope=only 单次最多转发的目标群数（0=禁非管理员跨群，1=保留单群定向转发自由）"
   },
   "broadcast_scope": {
     "type": "string",

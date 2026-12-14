@@ -164,6 +164,32 @@ def _fingerprint(chain) -> str:
     return hashlib.sha256(_canon(chain).encode("utf-8")).hexdigest()[:16]
 
 
+_NORM_STRIP_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+
+
+def _normalize_lineage_text(text: str) -> str:
+    """Normalize plain text for light-rewording lineage detection."""
+    return _NORM_STRIP_RE.sub("", str(text or "").lower())
+
+
+def _is_similar_lineage_text(a: str, b: str) -> bool:
+    """Detect lightly reworded bounce-backs without false-positiving unrelated messages."""
+    if not a or not b:
+        return False
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) >= 4 and short in long_:
+        return True
+    if len(short) < 4:
+        return False
+    bg_a = {a[i : i + 2] for i in range(len(a) - 1)}
+    bg_b = {b[i : i + 2] for i in range(len(b) - 1)}
+    if not bg_a or not bg_b:
+        return False
+    inter = len(bg_a & bg_b)
+    union = len(bg_a | bg_b)
+    return (inter / union) >= 0.55 or (inter / min(len(bg_a), len(bg_b))) >= 0.70
+
+
 def parse_scope(raw) -> str | None:
     """把 scope 参数（含中文别名）归一成 all/only/except/here。"""
     t = str(raw or "").strip().lower()
@@ -323,13 +349,17 @@ class ForwardPlugin(Star):
                 return r
         return None
 
-    def _hop_depth(self, records, anchors, origin):
-        """G8：血缘深度 = 1 + max{存活记录 depth | 锚点相交 或 来源群 ∈ 该记录目标集}。"""
+    def _hop_depth(self, records, fp, anchors, norm_text, origin):
+        """G8：血缘深度 = 1 + max{存活记录 depth | 同指纹 / 同锚点 / 来源群命中且正文相似}。"""
         best = -1
         for r in records:
-            hit = bool(anchors and set(r.get("anchors") or []) & anchors)
+            hit = (r.get("fp") == fp) or bool(
+                anchors and set(r.get("anchors") or []) & anchors
+            )
             if not hit and origin and origin in (r.get("targets") or []):
-                hit = True
+                rec_norm = str(r.get("norm_text") or "")
+                if _is_similar_lineage_text(norm_text, rec_norm):
+                    hit = True
             if hit:
                 best = max(best, int(r.get("depth", 0)))
         return best + 1
@@ -415,15 +445,18 @@ class ForwardPlugin(Star):
             logger.exception("[forward] list_forward_targets 取群失败")
             return self._reject(E_GROUP_LIST_FAILED)
         origin = event.get_group_id() or ""
+        restrict_view = bool(self._get("admin_only_broadcast", True)) and not event.is_admin()
+        reachable_set = set(reachable)
         items = sorted(
             (
                 {
                     "id": gid,
                     "name": name,
-                    "available": gid in set(reachable),
-                    "reason": blocked.get(gid, ""),
+                    "available": gid in reachable_set,
+                    "reason": "" if restrict_view else blocked.get(gid, ""),
                 }
                 for gid, name in all_groups.items()
+                if (not restrict_view) or (gid in reachable_set)
             ),
             key=lambda x: x["id"],
         )
@@ -435,8 +468,12 @@ class ForwardPlugin(Star):
                 "available_count": available_count,
                 "current_group_id": origin,
                 "groups": items,
-                "message": "机器人共在 %d 个群，其中 %d 个当前可投递。"
-                % (len(items), available_count),
+                "message": (
+                    "当前共有 %d 个可投递的目标群。" % available_count
+                    if restrict_view
+                    else "机器人共在 %d 个群，其中 %d 个当前可投递。"
+                    % (len(items), available_count)
+                ),
             },
             ensure_ascii=False,
         )
@@ -548,7 +585,7 @@ class ForwardPlugin(Star):
     # ------------------------------------------------------------ 核心
 
     async def _do_forward(self, event, source, scope_raw, group_ids_raw=""):
-        if event.get_platform_name() != "aiocqhttp":
+        if event.get_platform_name() not in ("aiocqhttp", "napcat_qr"):
             return self._reject(E_UNSUPPORTED_PLATFORM)
         if not self._enabled:
             return self._reject(E_DISABLED)
@@ -560,9 +597,10 @@ class ForwardPlugin(Star):
                 detail="scope 只接受 all / only / except / here，收到「%s」" % scope_raw,
             )
 
-        # G6 权限
-        if scope == "all" and bool(self._get("admin_only_broadcast", True)) \
-                and not event.is_admin():
+        # G6 权限：all / except 均属群体广播语义，admin_only_broadcast=True 时严限管理员
+        admin_only = bool(self._get("admin_only_broadcast", True))
+        is_admin = bool(event.is_admin())
+        if admin_only and not is_admin and scope in ("all", "except"):
             return self._reject(E_PERMISSION_DENIED)
 
         # G1 载荷
@@ -597,6 +635,7 @@ class ForwardPlugin(Star):
         now = time.time()
         fp = _fingerprint(chain)
         anchors = _anchors(chain)
+        norm_text = _normalize_lineage_text(_plain_text(chain))
 
         # 目标集 T(o)
         try:
@@ -614,6 +653,16 @@ class ForwardPlugin(Star):
                    else "配置层白名单为空或无其他群")
             hint = "若需广播到所有群，请在插件配置中将 broadcast_scope 设为 all 或在 group_whitelist 中填入目标群" if scope == "all" else ""
             return self._reject(E_NO_TARGET, detail="（%s）" % why, hint=hint)
+
+        # G6 权限（分层补偿）：非管理员通过 scope=only 跨群转发受 non_admin_max_targets 约束
+        if admin_only and not is_admin and scope == "only":
+            max_non_admin = max(0, int(self._get("non_admin_max_targets", 1)))
+            if len(targets) > max_non_admin:
+                return self._reject(
+                    E_PERMISSION_DENIED,
+                    detail="非管理员单次最多转发至 %d 个群，多群广播需要管理员权限。" % max_non_admin,
+                )
+
         truncated = False
         if len(targets) > self._max_fanout:
             targets = targets[: self._max_fanout]
@@ -622,7 +671,7 @@ class ForwardPlugin(Star):
         # ★ 原子段：G8 深度 → G2 查重 → G3 冷却 → 单用户频次 → 占位 IN_FLIGHT
         async with self._lock:
             records = self._live_records(now)
-            depth = self._hop_depth(records, anchors, origin)
+            depth = self._hop_depth(records, fp, anchors, norm_text, origin)
             if depth > self._max_hop:
                 return self._reject(E_HOP_LIMIT, depth=depth)
 
@@ -649,6 +698,7 @@ class ForwardPlugin(Star):
             record = {
                 "fp": fp,
                 "anchors": sorted(anchors)[:20],
+                "norm_text": norm_text[:300],
                 "epoch": uuid.uuid4().hex[:8],
                 "targets": list(targets),
                 "scope": scope,

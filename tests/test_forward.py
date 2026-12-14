@@ -190,8 +190,8 @@ def make_plugin(groups=("2", "3", "4"), fail_on=None, **cfg):
     base.update(cfg)
     ctx = FakeContext(groups=list(groups), fail_on=fail_on)
     plugin = fwd.ForwardPlugin(ctx, base)
-    plugin._state = {"records": []}
-    plugin._state_path = __import__("pathlib").Path("/tmp/_fwd_test_state.json")
+    plugin._state = {"records": [], "sender_hits": {}}
+    plugin._state_path = __import__("pathlib").Path(__import__("tempfile").gettempdir()) / "_fwd_test_state.json"
     return plugin, ctx
 
 
@@ -323,21 +323,22 @@ def test_T2b_same_anchor_second_hop_blocked():
 
 
 def test_G8_hop_limit_blocks_lineage_continuation():
-    """G8：锚点不同（避开 G2），但来源群 ∈ 上一跳目标集 → 血缘识别 → 深度超限被拒。
-
-    这是 G2 的**兜底**：若 AI 把内容改写到锚点消失，指纹与锚点都失效，
-    仍由血缘深度（G8）保证终止性 —— 这是唯一不依赖内容指纹的硬保证。
-    """
+    """G8：锚点被剥离但正文轻改写回弹 → 血缘识别拦住；完全无关新消息 → 零误伤放行。"""
     plugin, _ = make_plugin(max_hop=0)
     import json as _json
 
     r1 = _json.loads(run(plugin._do_forward(quoted_event(group="1"), "quoted", "all")))
     assert r1["ok"] and r1["depth"] == 0
 
-    # 完全不同的一条消息（无锚点重合），但来自群 2 —— 上一跳的目标之一
-    ev2 = FakeEvent([Plain("另一条完全不相干的消息")], group="2")
-    r2 = _json.loads(run(plugin._do_forward(ev2, "current", "all")))
-    assert r2["error"] == fwd.E_HOP_LIMIT, f"血缘续接应被 G8 拦住：{r2}"
+    # 1. 完全无关的新消息来自群 2，绝不应误触 E_HOP_LIMIT
+    ev_unrelated = FakeEvent([Plain("今天晚饭吃什么呀")], group="2")
+    r_unrelated = _json.loads(run(plugin._do_forward(ev_unrelated, "current", "all")))
+    assert r_unrelated["ok"] is True, f"无关新消息不应被 G8 误伤：{r_unrelated}"
+
+    # 2. 去掉链接锚点但保留原正文轻改写回弹 → 应被 G8 血缘深度拦住
+    ev_reword = FakeEvent([Plain("转发一下：看这个 能量巨大")], group="2")
+    r2 = _json.loads(run(plugin._do_forward(ev_reword, "current", "all")))
+    assert r2["error"] == fwd.E_HOP_LIMIT, f"轻改写回弹应被 G8 拦住：{r2}"
 
 
 # ------------------------------------------------------------------ I8 / T4：三值回执
