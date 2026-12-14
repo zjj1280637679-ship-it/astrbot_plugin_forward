@@ -207,7 +207,7 @@ def validate_group_ids(tokens: list, all_groups: dict, reachable: set) -> tuple:
         return [], (
             E_BAD_ARG,
             "group_ids 只接受群号（纯数字），收到「%s」。"
-            "群名请先用 list_forward_targets 查表换成群号。" % "、".join(non_digit),
+            "群名请先用 qq_forward(action='list_targets') 查表换成群号。" % "、".join(non_digit),
         )
     if unknown:
         return [], (E_GROUP_NOT_FOUND, "机器人不在群 %s 里。" % "、".join(unknown))
@@ -369,37 +369,46 @@ class ForwardPlugin(Star):
 
     # ------------------------------------------------------------ 工具面
 
-    @filter.llm_tool(name="forward_message")
+    @filter.llm_tool(name="qq_forward")
+    async def qq_forward(
+        self,
+        event: AstrMessageEvent,
+        action: str = "send",
+        source: str = "quoted",
+        scope: str = "all",
+        group_ids: str = "",
+    ) -> str:
+        """QQ 跨群转发与可用目标群查询（统一入口）。
+
+        先查群名对应数字群号用 action="list_targets"；转发引用或当前消息用 action="send"。
+
+        Args:
+            action(string): "send"=执行转发（默认）；"list_targets"=查询机器人所在所有群号/群名及可投递状态。
+            source(string): action="send" 生效。"quoted"=被引用消息（默认）；"current"=当前消息。
+            scope(string): action="send" 生效。"all"=所有可投群；"only"=仅发 group_ids；"except"=排除 group_ids；"here"=仅本群。
+            group_ids(string): 目标纯数字群号，逗号分隔（scope="only"/"except" 时必填）。
+        """
+        act = str(action or "send").strip().lower()
+        if act in ("list_targets", "list", "targets", "groups", "查群"):
+            return await self.list_forward_targets(event)
+        if act in ("send", "forward", "转发"):
+            return await self.forward_message(event, source=source, scope=scope, group_ids=group_ids)
+        return self._reject(
+            E_BAD_ARG,
+            detail=f"action 只能是 'send' 或 'list_targets'，收到「{action}」",
+        )
+
     async def forward_message(
         self, event: AstrMessageEvent, source: str = "quoted", scope: str = "all",
         group_ids: str = ""
     ) -> str:
-        """【工具是什么】：群消息跨群转发与广播投递工具。
-        【功能】：提取当前会话中的引用消息或当前消息本身，转发投递至指定的目标群聊。
-        【返回状态】：目标群投递详情（包含已投递成功群列表、不可投递阻断原因、去重指纹状态）。
-        【最小例子】：
-        - forward_message(source="quoted", scope="all")：将引用的消息广播到所有可投递群
-        - forward_message(source="quoted", scope="only", group_ids="1017786877")：将引用的消息转发到指定群
-        - forward_message(source="current", scope="only", group_ids="1017786877")：将当前消息内容转发到指定群
-        - forward_message(source="quoted", scope="except", group_ids="1073672548")：广播到除指定群外的所有群
-
-        Args:
-            source(string): 转发内容源。默认 "quoted"=被引用的消息；"current"=当前消息本身
-            scope(string): 目标投递策略。"all"=所有可投群；"only"=仅发送到 group_ids 列出的群；"except"=发往所有可投群但排除 group_ids；"here"=仅发本群
-            group_ids(string): 目标数字群号，多个用逗号分隔（如 "1017786877,1073672548"），scope 为 "only" 或 "except" 时必填
-        """
+        """内部执行转发（供 qq_forward 与测试复用）。"""
         if not bool(self._get("enable_llm_tool", True)):
             return self._reject(E_DISABLED)
         return await self._do_forward(event, source, scope, group_ids)
 
-    @filter.llm_tool(name="list_forward_targets")
     async def list_forward_targets(self, event: AstrMessageEvent) -> str:
-        """【工具是什么】：机器人所在群聊列表与投递状态查询工具。
-        【功能】：读取当前机器人所在的所有群聊名称、数字群号及当前是否满足投递条件（available 及阻断原因 reason）。
-        【返回状态】：群聊总数、当前可用群数、群列表 JSON（包含群号 id、群名 name、可用性 available、阻断原因 reason）。
-        【最小例子】：
-        - list_forward_targets()：获取群名与群号对照表及各群可用状态
-        """
+        """内部查询可投递群列表（供 qq_forward 与测试复用）。"""
         try:
             all_groups, reachable, blocked = await self._snapshot(event)
         except Exception:
